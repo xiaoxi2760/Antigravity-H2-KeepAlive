@@ -1,0 +1,14 @@
+*.log
+*.tmp
+*.prev
+proxy.log*
+telemetry*.json
+ui-settings*.json
+plugins-cache*.json
+launcher-session.json
+prism-cli-out.txt
+certs/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
