@@ -10,5 +10,6 @@ prism-cli-out.txt
 certs/
 __pycache__/
 *.pyc
+*.mp4
 .DS_Store
 Thumbs.db

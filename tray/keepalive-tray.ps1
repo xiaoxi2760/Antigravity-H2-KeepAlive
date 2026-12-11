@@ -253,20 +253,67 @@ function Test-LocalPortOpen {
 }
 
 function Get-DetectedWindowsProxy {
+    param([int]$SelfPort = 0)
+    foreach ($envName in @('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')) {
+        $ev = [Environment]::GetEnvironmentVariable($envName)
+        if ($ev -and $ev.Trim()) {
+            $s = $ev.Trim()
+            if ($s -notmatch '://') { $s = "http://$s" }
+            try {
+                $u = [Uri]$s
+                if ($u.Host -and $u.Port -gt 0 -and -not (($u.Host -eq '127.0.0.1' -or $u.Host -eq 'localhost') -and $u.Port -eq $SelfPort)) {
+                    $scheme = if ($u.Scheme -like 'socks*') { 'socks5' } else { 'http' }
+                    return "${scheme}://$($u.Host):$($u.Port)"
+                }
+            } catch {}
+        }
+    }
     try {
         $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
         if ($reg -and $reg.ProxyEnable -eq 1 -and $reg.ProxyServer) {
-            $raw = [string]$reg.ProxyServer
-            if ($raw -match 'https?=([^;]+)') { return "http://$($matches[1])" }
-            if ($raw -notmatch '=') { return "http://$raw" }
+            $raw = ([string]$reg.ProxyServer).Trim()
+            if ($raw) {
+                $candidate = ''
+                if ($raw.Contains('=') -and -not $raw.Contains('://')) {
+                    $map = @{}
+                    foreach ($part in ($raw -split ';')) {
+                        $idx = $part.IndexOf('=')
+                        if ($idx -gt 0) {
+                            $k = $part.Substring(0, $idx).Trim().ToLowerInvariant()
+                            $v = $part.Substring($idx + 1).Trim()
+                            if ($v) { $map[$k] = $v }
+                        }
+                    }
+                    if ($map.ContainsKey('https')) { $candidate = "http://$($map['https'])" }
+                    elseif ($map.ContainsKey('http')) { $candidate = "http://$($map['http'])" }
+                    elseif ($map.ContainsKey('socks')) { $candidate = "socks5://$($map['socks'])" }
+                } elseif ($raw -notmatch '://') {
+                    $candidate = "http://$raw"
+                } else {
+                    $candidate = $raw
+                }
+                if ($candidate) {
+                    try {
+                        $u = [Uri]$candidate
+                        if ($u.Host -and $u.Port -gt 0 -and -not (($u.Host -eq '127.0.0.1' -or $u.Host -eq 'localhost') -and $u.Port -eq $SelfPort)) {
+                            $scheme = if ($u.Scheme -like 'socks*') { 'socks5' } else { 'http' }
+                            return "${scheme}://$($u.Host):$($u.Port)"
+                        }
+                    } catch {}
+                }
+            }
         }
     } catch {}
+    return $null
+}
+
+function Find-OpenLocalProxyPort {
     foreach ($p in @(7897, 7890, 10809, 10808, 1080)) {
         if (Test-LocalPortOpen -TargetPort $p -TimeoutMs 80) {
-            return "http://127.0.0.1:$p"
+            return $p
         }
     }
-    return $null
+    return 0
 }
 
 function Launch-AntigravityWithKeepAlive {
@@ -811,24 +858,27 @@ function Set-AutoStartEnabled {
 }
 
 function Update-UpstreamProbe {
+    $pPort = [int]$script:Config.port
     $cfgUp = [string]$script:Config.upstream
     $displayTarget = $cfgUp
     $probeHost = ''
     $probePort = 0
+    $openHintPort = 0
 
     if (-not $cfgUp -or $cfgUp -eq 'auto') {
-        $det = Get-DetectedWindowsProxy
+        $det = Get-DetectedWindowsProxy -SelfPort $pPort
         if ($det) {
             $displayTarget = $det -replace '^https?://', ''
             if ($det -match '://([^:]+):(\d+)') {
                 $probeHost = $matches[1]; $probePort = [int]$matches[2]
             }
         } else {
-            $displayTarget = '直连（未检测到上游）'
+            $displayTarget = '直连 / TUN 自动跟随'
+            $openHintPort = Find-OpenLocalProxyPort
         }
     } elseif ($cfgUp -eq 'direct' -or $cfgUp -eq 'none') {
         $displayTarget = '直连模式'
-    } elseif ($cfgUp -match '://([^:]+):(\d+)') {
+    } elseif ($cfgUp -match '^(?:(?:https?|socks5?)://)?([^:/]+):(\d+)') {
         $displayTarget = "$($matches[1]):$($matches[2])"
         $probeHost = $matches[1]; $probePort = [int]$matches[2]
     }
@@ -842,11 +892,15 @@ function Update-UpstreamProbe {
             $ui.StatUpstreamSub.Text = "端口 $probePort TCP 可达"
         } else {
             $ui.StatUpstreamDot.Fill = $bc.ConvertFromString($sem.errDot)
-            $ui.StatUpstreamSub.Text = "端口 $probePort 不可达，请检查 VPN"
+            $ui.StatUpstreamSub.Text = "端口 $probePort 不可达，请检查代理"
         }
     } else {
         $ui.StatUpstreamDot.Fill = $bc.ConvertFromString($sem.infoDot)
-        $ui.StatUpstreamSub.Text = '无需本地上游代理'
+        $ui.StatUpstreamSub.Text = if ($openHintPort -gt 0) {
+            "系统代理未开（检测到本机 :$openHintPort 在线）"
+        } else {
+            '直接出站 / 自动跟随 TUN 网卡'
+        }
     }
 }
 
@@ -1216,23 +1270,36 @@ function Render-PluginsList {
     $data = $script:PluginsData
     $tb = $script:CurrentTheme.brushes
     $sem = $script:CurrentTheme.sem
-    if (-not $data -or -not $data.plugins) {
+    $bc = New-Object System.Windows.Media.BrushConverter
+    $allPlugins = if ($data -and $null -ne $data.plugins) { @($data.plugins) } else { @() }
+    if (-not $data -or $allPlugins.Count -eq 0) {
+        $ui.TxtPluginSummary.Text = if ($data) {
+            "共 $([int]$data.totalCount) 个插件 · Sidecar 在线 $([int]$data.onlineSidecarCount) 个"
+        } else {
+            '未检测到插件数据'
+        }
         $emptyTb = New-Object System.Windows.Controls.TextBlock
-        $emptyTb.Text = '暂未扫描到插件信息。'
-        $emptyTb.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString($tb.TextSecondaryBrush)
+        $emptyTb.Text = '当前 ~/.gemini/config/plugins 目录下暂未安装任何插件。'
+        $emptyTb.Foreground = $bc.ConvertFromString($tb.TextSecondaryBrush)
         $ui.PluginsListHost.Children.Add($emptyTb) | Out-Null
         return
     }
 
     $q = ([string]$ui.InputPluginSearch.Text).Trim().ToLowerInvariant()
-    $filtered = @($data.plugins | Where-Object {
+    $filtered = @($allPlugins | Where-Object {
         if (-not $q) { return $true }
         $hay = ("$($_.displayName) $($_.dirName) $($_.version) $($_.description)").ToLowerInvariant()
         return $hay.Contains($q)
     })
 
     $ui.TxtPluginSummary.Text = "共 $($data.totalCount) 个插件 · Sidecar 在线 $($data.onlineSidecarCount) 个"
-    $bc = New-Object System.Windows.Media.BrushConverter
+    if ($filtered.Count -eq 0) {
+        $noMatchTb = New-Object System.Windows.Controls.TextBlock
+        $noMatchTb.Text = "没有匹配 `"$($ui.InputPluginSearch.Text.Trim())`" 的插件。"
+        $noMatchTb.Foreground = $bc.ConvertFromString($tb.TextSecondaryBrush)
+        $ui.PluginsListHost.Children.Add($noMatchTb) | Out-Null
+        return
+    }
 
     foreach ($p in $filtered) {
         $card = New-Object System.Windows.Controls.Border
@@ -1643,11 +1710,19 @@ $ui.BtnRefreshPlugins.add_Click({ Start-PluginsScan })
 $ui.InputPluginSearch.add_TextChanged({ Render-PluginsList })
 $ui.BtnOpenPluginsDir.add_Click({
     $p = Join-Path $HOME '.gemini\config\plugins'
-    if (Test-Path -LiteralPath $p) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$p`"" }
+    if (Test-Path -LiteralPath $p) {
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$p`""
+    } else {
+        Show-PluginToast -Message "目录尚未创建：$p"
+    }
 })
 $ui.BtnOpenPluginDataDir.add_Click({
     $p = Join-Path $HOME '.gemini\antigravity\plugin_data'
-    if (Test-Path -LiteralPath $p) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$p`"" }
+    if (Test-Path -LiteralPath $p) {
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$p`""
+    } else {
+        Show-PluginToast -Message "目录尚未创建：$p"
+    }
 })
 
 # Logs events

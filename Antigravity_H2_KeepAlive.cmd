@@ -6,6 +6,7 @@ title Antigravity HTTP/2 心跳保活代理 (防30秒静默EOF断流)
 set "SELF=%~f0"
 set "NODE_BIN="
 set "USE_ELECTRON_NODE="
+if defined ANTIGRAVITY_EXE set "ANTIGRAVITY_EXE=%ANTIGRAVITY_EXE:"=%"
 
 where node.exe >nul 2>&1
 if %ERRORLEVEL%==0 (
@@ -35,11 +36,16 @@ if %ERRORLEVEL%==0 (
         )
     )
     if not defined NODE_BIN (
-        for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall" /s /f "Antigravity.exe" 2^>nul ^| findstr /i "DisplayIcon"') do (
-            for /f "tokens=1 delims=," %%X in ("%%B") do (
-                if not defined NODE_BIN if exist "%%~X" (
-                    set "NODE_BIN=%%~X"
-                    set "USE_ELECTRON_NODE=1"
+        for %%H in (
+            "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall"
+            "HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall"
+        ) do (
+            if not defined NODE_BIN for /f "tokens=2,*" %%A in ('reg query "%%~H" /s /f "Antigravity.exe" 2^>nul ^| findstr /i "DisplayIcon"') do (
+                for /f "tokens=1 delims=," %%X in ("%%B") do (
+                    if not defined NODE_BIN if exist "%%~X" (
+                        set "NODE_BIN=%%~X"
+                        set "USE_ELECTRON_NODE=1"
+                    )
                 )
             )
         )
