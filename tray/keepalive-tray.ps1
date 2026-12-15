@@ -167,10 +167,11 @@ if ($InstanceSuffix) {
 # Load persisted settings
 $savedSettings = Read-JsonFileSafe -FilePath $script:SettingsPath
 $script:Config = [ordered]@{
-    port     = 18765
-    pingSec  = 10
-    upstream = 'auto'
-    theme    = 'light-sky'
+    port              = 18765
+    pingSec           = 10
+    upstream          = 'auto'
+    theme             = 'light-sky'
+    injectUpstreamEnv = $true
 }
 if ($savedSettings) {
     if ($savedSettings.port -and [int]$savedSettings.port -ge 1024 -and [int]$savedSettings.port -le 65535) {
@@ -184,6 +185,9 @@ if ($savedSettings) {
     }
     if ($savedSettings.theme -and [string]$savedSettings.theme -ne '') {
         $script:Config.theme = [string]$savedSettings.theme
+    }
+    if ($null -ne $savedSettings.PSObject.Properties['injectUpstreamEnv']) {
+        $script:Config.injectUpstreamEnv = [bool]$savedSettings.injectUpstreamEnv
     }
 }
 if ($Port -gt 0) {
@@ -316,6 +320,60 @@ function Find-OpenLocalProxyPort {
     return 0
 }
 
+function Resolve-EffectiveUpstreamForIdeEnv {
+    param([int]$SelfPort)
+    if (-not [bool]$script:Config.injectUpstreamEnv) { return $null }
+
+    $cfgUp = ([string]$script:Config.upstream).Trim()
+    $rawUrl = $null
+    if ($cfgUp -eq 'direct' -or $cfgUp -eq 'none') {
+        return $null
+    } elseif (-not $cfgUp -or $cfgUp -eq 'auto') {
+        $rawUrl = Get-DetectedWindowsProxy -SelfPort $SelfPort
+    } else {
+        $s = $cfgUp
+        if ($s -notmatch '://') { $s = "http://$s" }
+        $rawUrl = $s
+    }
+    if (-not $rawUrl) { return $null }
+
+    try {
+        $u = [Uri]$rawUrl
+        if (-not $u.Host -or $u.Port -le 0) { return $null }
+        if (($u.Host -eq '127.0.0.1' -or $u.Host -eq 'localhost') -and $u.Port -eq $SelfPort) {
+            return $null
+        }
+        if (-not (Test-LocalPortOpen -TargetHost $u.Host -TargetPort $u.Port -TimeoutMs 250)) {
+            return $null
+        }
+        $scheme = if ($u.Scheme -like 'socks*') { 'socks5' } else { 'http' }
+        return [PSCustomObject]@{
+            Scheme = $scheme
+            Host   = $u.Host
+            Port   = $u.Port
+            Url    = "${scheme}://$($u.Host):$($u.Port)"
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Merge-NoProxyBypassList {
+    param([string]$ExistingValue)
+    $items = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($req in @('localhost', '127.0.0.1', '::1')) {
+        if ($seen.Add($req)) { $items.Add($req) }
+    }
+    if ($ExistingValue) {
+        foreach ($part in ($ExistingValue -split '[,;]')) {
+            $t = $part.Trim()
+            if ($t -and $seen.Add($t)) { $items.Add($t) }
+        }
+    }
+    return ($items -join ',')
+}
+
 function Launch-AntigravityWithKeepAlive {
     param(
         [string]$AgyExe,
@@ -368,6 +426,24 @@ function Launch-AntigravityWithKeepAlive {
     $psi.EnvironmentVariables['AGY_LLM_GATEWAY_PROXY_URL'] = "http://127.0.0.1:$TargetPort"
     $psi.EnvironmentVariables['AGY_LLM_GATEWAY_CA_CERT'] = $CaCert
     $psi.EnvironmentVariables['AGY_CA_CERT'] = $CaCert
+
+    $upEnv = Resolve-EffectiveUpstreamForIdeEnv -SelfPort $TargetPort
+    $injectedUpUrl = ''
+    if ($upEnv) {
+        $bypass = Merge-NoProxyBypassList -ExistingValue $psi.EnvironmentVariables['NO_PROXY']
+        $psi.EnvironmentVariables['NO_PROXY'] = $bypass
+        $psi.EnvironmentVariables['no_proxy'] = $bypass
+        $psi.EnvironmentVariables['ALL_PROXY'] = $upEnv.Url
+        $psi.EnvironmentVariables['all_proxy'] = $upEnv.Url
+        if ($upEnv.Scheme -eq 'http') {
+            $psi.EnvironmentVariables['HTTP_PROXY'] = $upEnv.Url
+            $psi.EnvironmentVariables['HTTPS_PROXY'] = $upEnv.Url
+            $psi.EnvironmentVariables['http_proxy'] = $upEnv.Url
+            $psi.EnvironmentVariables['https_proxy'] = $upEnv.Url
+        }
+        $injectedUpUrl = $upEnv.Url
+    }
+
     if ($psi.EnvironmentVariables.ContainsKey('ELECTRON_RUN_AS_NODE')) {
         $psi.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
     }
@@ -375,10 +451,12 @@ function Launch-AntigravityWithKeepAlive {
     if ($startedProc) {
         $script:ManagedAgyPid = $startedProc.Id
         $script:ManagedLaunchUtc = [DateTime]::UtcNow
+        $script:ManagedUpstreamEnvUrl = $injectedUpUrl
         Write-JsonFileSafe -FilePath $script:SessionPath -Obj @{
-            agyPid        = $startedProc.Id
-            launchedAtUtc = $script:ManagedLaunchUtc.ToString('o')
-            proxyPort     = $TargetPort
+            agyPid            = $startedProc.Id
+            launchedAtUtc     = $script:ManagedLaunchUtc.ToString('o')
+            proxyPort         = $TargetPort
+            upstreamEnvUrl    = $injectedUpUrl
         } | Out-Null
     }
     return $true
@@ -402,6 +480,7 @@ $script:ExitNotified = $false
 $script:HideTipShown = $false
 $script:ManagedAgyPid = 0
 $script:ManagedLaunchUtc = $null
+$script:ManagedUpstreamEnvUrl = ''
 $script:ActiveTab = 'overview'
 $script:LogFilter = 'all'
 $script:LastLogSize = -1L
@@ -420,6 +499,7 @@ if ($prevSession -and $prevSession.launchedAtUtc) {
     try {
         $script:ManagedLaunchUtc = [DateTime]::Parse($prevSession.launchedAtUtc).ToUniversalTime()
         $script:ManagedAgyPid = [int]$prevSession.agyPid
+        if ($prevSession.upstreamEnvUrl) { $script:ManagedUpstreamEnvUrl = [string]$prevSession.upstreamEnvUrl }
     } catch {}
 }
 
@@ -549,7 +629,7 @@ foreach ($name in @(
     'StatGatewayValue', 'StatGatewaySub', 'StatOriginSub',
     'InputPort', 'InputPingSec', 'InputUpstream',
     'BtnPing10', 'BtnPing15', 'BtnPing20', 'BtnUpAuto', 'BtnUp7897', 'BtnUpDirect', 'BtnSaveApply',
-    'ChkAutoStartTray', 'BtnCreateShortcuts', 'BtnOpenDataDir', 'BtnOpenScriptDir',
+    'ChkInjectUpstreamEnv', 'ChkAutoStartTray', 'BtnCreateShortcuts', 'BtnOpenDataDir', 'BtnOpenScriptDir',
     'TxtPluginSummary', 'InputPluginSearch', 'BtnRefreshPlugins', 'BtnOpenPluginsDir', 'BtnOpenPluginDataDir',
     'PluginToastBorder', 'PluginToastText', 'PluginsListHost',
     'BtnLogFilterAll', 'BtnLogFilterPing', 'BtnLogFilterReq', 'BtnLogFilterErr',
@@ -1151,7 +1231,8 @@ function Refresh-AllStatus {
             $managed = $true
         }
         if ($managed) {
-            $ui.HeroAgyStatus.Text = "Antigravity 客户端：运行中 · 已接入 H2 保活 (PID $($firstAgy.Id))"
+            $envTag = if ($script:ManagedUpstreamEnvUrl) { " + 上游代理 $($script:ManagedUpstreamEnvUrl -replace '^https?://','')" } else { '' }
+            $ui.HeroAgyStatus.Text = "Antigravity 客户端：运行中 · 已接入 H2 保活$envTag (PID $($firstAgy.Id))"
             $ui.HeroAgyStatus.Foreground = $bc.ConvertFromString($sem.okFg)
             $ui.BtnLaunchAgy.Content = '重启 Antigravity'
         } else {
@@ -1532,10 +1613,13 @@ function Set-TrayStatus {
 }
 
 # --- Event Wiring ---
+$script:UiReady = $false
 $ui.InputPort.Text = [string]$script:Config.port
 $ui.InputPingSec.Text = [string]$script:Config.pingSec
 $ui.InputUpstream.Text = [string]$script:Config.upstream
+$ui.ChkInjectUpstreamEnv.IsChecked = [bool]$script:Config.injectUpstreamEnv
 $ui.ChkAutoStartTray.IsChecked = (Test-AutoStartEnabled)
+$script:UiReady = $true
 
 $ui.BtnMin.add_Click({ $script:Window.WindowState = [System.Windows.WindowState]::Minimized })
 $ui.BtnClose.add_Click({ $script:Window.Close() })
@@ -1570,7 +1654,11 @@ $ui.BtnLaunchAgy.add_Click({
     $exe = if ($script:AgyExe) { $script:AgyExe } else { Find-AntigravityExe }
     $ok = Launch-AntigravityWithKeepAlive -AgyExe $exe -TargetPort ([int]$script:Config.port) -CaCert $script:CaCertPath
     if ($ok) {
-        Show-HeroToast -Message '已拉起 Antigravity 并注入 HTTP/2 保活网关' -Kind 'ok'
+        if ($script:ManagedUpstreamEnvUrl) {
+            Show-HeroToast -Message "已拉起 Antigravity（H2 保活 + 已同步上游环境代理 $($script:ManagedUpstreamEnvUrl)）" -Kind 'ok'
+        } else {
+            Show-HeroToast -Message '已拉起 Antigravity 并注入 HTTP/2 保活网关' -Kind 'ok'
+        }
     }
     Refresh-AllStatus
 })
@@ -1682,7 +1770,22 @@ $ui.BtnSaveApply.add_Click({
     }
 })
 
-$ui.ChkAutoStartTray.add_Click({
+$onToggleInjectUpstreamEnv = {
+    if (-not $script:UiReady) { return }
+    $checked = [bool]$ui.ChkInjectUpstreamEnv.IsChecked
+    $script:Config.injectUpstreamEnv = $checked
+    Write-JsonFileSafe -FilePath $script:SettingsPath -Obj $script:Config | Out-Null
+    if ($checked) {
+        Show-HeroToast -Message '已开启：下次拉起 Antigravity 时同步注入连通的上游代理环境变量（重启 IDE 后生效）' -Kind 'ok'
+    } else {
+        Show-HeroToast -Message '已关闭：启动 Antigravity 时仅注入 H2 保活网关（重启 IDE 后生效）' -Kind 'info'
+    }
+}
+$ui.ChkInjectUpstreamEnv.add_Checked($onToggleInjectUpstreamEnv)
+$ui.ChkInjectUpstreamEnv.add_Unchecked($onToggleInjectUpstreamEnv)
+
+$onToggleAutoStart = {
+    if (-not $script:UiReady) { return }
     $checked = [bool]$ui.ChkAutoStartTray.IsChecked
     Set-AutoStartEnabled -Enabled $checked
     if ($checked) {
@@ -1690,7 +1793,9 @@ $ui.ChkAutoStartTray.add_Click({
     } else {
         Show-HeroToast -Message '已关闭开机自启' -Kind 'info'
     }
-})
+}
+$ui.ChkAutoStartTray.add_Checked($onToggleAutoStart)
+$ui.ChkAutoStartTray.add_Unchecked($onToggleAutoStart)
 
 $ui.BtnCreateShortcuts.add_Click({
     $exe = if ($script:AgyExe) { $script:AgyExe } else { Find-AntigravityExe }

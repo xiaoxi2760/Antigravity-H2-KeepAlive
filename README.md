@@ -18,6 +18,7 @@
 3. **实时遥测与参数可视化**：`PING` 心跳延迟与实时波形、活跃流/请求/重连统计、上游代理 TCP 连通测试、心跳间隔/端口/开机自启设置及实时日志过滤。
 4. **插件与 Sidecar 管理页**：以只读安全模式扫描 `~/.gemini/config/plugins/`，展示插件清单、Skills/MCP/Rules、Sidecar 在线状态、日志与目录直达，支持 `Wallpaper Prism` 官方 CLI 一键修复 Canary（`reset-canary` / `wake`）及 `Agy Powertools` 代理冲突自检。
 5. **CDP 插件协同兼容**：拉起 Antigravity 时自动附带 `--remote-debugging-port=0`，并将默认 `HTTP/2 PING` 心跳间隔调整为 **10 秒**，适配 `Wallpaper Prism` 与 `Powertools` 等依赖调试端口的扩展。
+6. **可选上游环境代理同步（免 TUN 辅助）**：在「概览与启动」页提供「同步注入上游代理环境变量」开关，仅在检测到已启用的 HTTP 上游代理且 TCP 连通时为宿主进程注入 `HTTP_PROXY`/`HTTPS_PROXY`（不填 `18765`，保留 `localhost,127.0.0.1,::1` 直连），帮助部分不读取 Windows 系统代理的插件或 OAuth 隧道免 TUN 出站；TUN / 直连模式自动跳过。
 
 ---
 
