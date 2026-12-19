@@ -89,7 +89,9 @@ const { execFileSync, spawn } = require("node:child_process");
 const LISTEN_HOST = "127.0.0.1";
 const DEFAULT_PORT = 18765;
 const DEFAULT_PING_SEC = 10;
-const PING_TIMEOUT_MS = 10000;
+const PING_TIMEOUT_MS = 20000;
+const MAX_CONSECUTIVE_PING_TIMEOUTS = 2;
+const H2_INITIAL_WINDOW_SIZE = 1024 * 1024;
 const IDLE_SWEEP_MS = 1000;
 const SESSION_IDLE_CLOSE_MS = 600000; // 10 分钟无请求后释放空闲池化连接
 
@@ -683,46 +685,69 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
     const existing = h2Pool.get(origin);
     if (existing) {
       if (existing.connecting) return existing.connecting;
-      if (!existing.session.closed && !existing.session.destroyed) return existing;
+      if (!existing.draining && !existing.session.closed && !existing.session.destroyed) return existing;
     }
 
     const entry = {
       origin,
       session: null,
+      rawSock: null,
+      tlsSock: null,
       lastActivityMs: Date.now(),
+      lastRxMs: Date.now(),
       lastStreamEndMs: Date.now(),
+      lastBytesRead: 0,
+      lastBytesWritten: 0,
       activeStreams: 0,
       pingInFlight: false,
+      consecutivePingTimeouts: 0,
+      draining: false,
       timer: null,
       connecting: null,
     };
 
     entry.connecting = (async () => {
-      let session;
-      if (!upstreamProxy) {
-        session = http2.connect(origin, { ALPNProtocols: ["h2"] });
-      } else {
-        const rawSock = await dialUpstream(upstreamProxy, targetHost, targetPort);
-        const tlsSock = tls.connect({
-          socket: rawSock,
-          servername: targetHost,
-          ALPNProtocols: ["h2"],
-        });
-        session = http2.connect(origin, {
-          createConnection: () => tlsSock,
-        });
-      }
+      const rawSock = await dialUpstream(upstreamProxy, targetHost, targetPort);
+      rawSock.setNoDelay(true);
+      rawSock.setKeepAlive(true, 15000);
+      const tlsSock = tls.connect({
+        socket: rawSock,
+        servername: targetHost,
+        ALPNProtocols: ["h2"],
+      });
+      const session = http2.connect(origin, {
+        createConnection: () => tlsSock,
+        settings: {
+          initialWindowSize: H2_INITIAL_WINDOW_SIZE,
+        },
+      });
 
+      entry.rawSock = rawSock;
+      entry.tlsSock = tlsSock;
       entry.session = session;
+      entry.lastBytesRead = rawSock.bytesRead || 0;
+      entry.lastBytesWritten = rawSock.bytesWritten || 0;
       entry.connecting = null;
 
       session.on("connect", () => {
-        entry.lastActivityMs = Date.now();
+        const now = Date.now();
+        entry.lastActivityMs = now;
+        entry.lastRxMs = now;
+        entry.lastBytesRead = rawSock.bytesRead || 0;
+        entry.lastBytesWritten = rawSock.bytesWritten || 0;
+        entry.consecutivePingTimeouts = 0;
         log(`[H2] 已连接 ${origin} (alpn=${session.alpnProtocol || "h2"})`);
       });
       session.on("goaway", (code) => {
-        log(`[H2] 收到 GOAWAY ${origin} code=${code}`);
+        entry.draining = true;
+        log(`[H2] 收到 GOAWAY ${origin} code=${code}，新请求将平滑切换至新连接`);
         if (h2Pool.get(origin) === entry) h2Pool.delete(origin);
+        if (entry.activeStreams === 0) {
+          try {
+            session.close();
+          } catch {}
+          cleanupEntry(entry);
+        }
       });
       session.on("error", (err) => {
         log(`[H2] 会话异常 ${origin}: ${err.message}`);
@@ -738,8 +763,31 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
           return;
         }
         const now = Date.now();
+
+        // 通过底层 socket 真实字节计数感知收发活跃度（涵盖大上下文上传与 H2 WINDOW_UPDATE/DATA）
+        const curRx = entry.rawSock ? entry.rawSock.bytesRead : 0;
+        const curTx = entry.rawSock ? entry.rawSock.bytesWritten : 0;
+        if (curRx > entry.lastBytesRead) {
+          entry.lastBytesRead = curRx;
+          entry.lastRxMs = now;
+          entry.lastActivityMs = now;
+          entry.consecutivePingTimeouts = 0;
+        }
+        if (curTx > entry.lastBytesWritten) {
+          entry.lastBytesWritten = curTx;
+          entry.lastActivityMs = now;
+        }
+
         const idleFor = now - entry.lastActivityMs;
         const noStreamFor = now - entry.lastStreamEndMs;
+
+        if (entry.draining && entry.activeStreams === 0) {
+          try {
+            session.close();
+          } catch {}
+          cleanupEntry(entry);
+          return;
+        }
 
         if (entry.activeStreams === 0 && noStreamFor > SESSION_IDLE_CLOSE_MS) {
           log(`[H2] 空闲超过 ${Math.round(noStreamFor / 1000)}s，释放连接 ${origin}`);
@@ -753,28 +801,81 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
         if (idleFor >= opts.pingMs && !entry.pingInFlight) {
           entry.pingInFlight = true;
           let timedOut = false;
+          const sentAt = now;
+          const sentRx = entry.rawSock ? entry.rawSock.bytesRead : 0;
+          const sentTx = entry.rawSock ? entry.rawSock.bytesWritten : 0;
+
           const pingTimer = setTimeout(() => {
             timedOut = true;
             entry.pingInFlight = false;
-            log(`[H2] PING 超时 ${origin}，销毁死连接`);
+            if (session.closed || session.destroyed) {
+              cleanupEntry(entry);
+              return;
+            }
+            const nowTs = Date.now();
+            const nowRx = entry.rawSock ? entry.rawSock.bytesRead : 0;
+            const nowTx = entry.rawSock ? entry.rawSock.bytesWritten : 0;
+
+            if (nowRx > sentRx || entry.lastRxMs > sentAt) {
+              entry.lastBytesRead = Math.max(entry.lastBytesRead, nowRx);
+              entry.lastRxMs = nowTs;
+              entry.lastActivityMs = nowTs;
+              entry.consecutivePingTimeouts = 0;
+              log(
+                `[H2] PING 响应较慢 (>${Math.round(PING_TIMEOUT_MS / 1000)}s)，期间已收到下行数据，保持连接 ${origin} (活跃流=${entry.activeStreams})`
+              );
+              return;
+            }
+            if (nowTx > sentTx && entry.activeStreams > 0) {
+              entry.lastBytesWritten = Math.max(entry.lastBytesWritten, nowTx);
+              entry.lastActivityMs = nowTs;
+              log(
+                `[H2] PING 响应较慢 (>${Math.round(PING_TIMEOUT_MS / 1000)}s)，大上下文仍在持续上传，延后判定 ${origin} (活跃流=${entry.activeStreams})`
+              );
+              return;
+            }
+
+            entry.consecutivePingTimeouts += 1;
+            if (entry.consecutivePingTimeouts < MAX_CONSECUTIVE_PING_TIMEOUTS) {
+              log(
+                `[H2] PING 响应延迟预警 (${entry.consecutivePingTimeouts}/${MAX_CONSECUTIVE_PING_TIMEOUTS}) ${origin}，暂不销毁，准备再次探测 (活跃流=${entry.activeStreams})`
+              );
+              return;
+            }
+
+            log(`[H2] PING 超时 (连续 ${entry.consecutivePingTimeouts} 次无响应) ${origin}，销毁死连接`);
             try {
               session.destroy(new Error("HTTP/2 PING timeout"));
             } catch {}
             cleanupEntry(entry);
           }, PING_TIMEOUT_MS);
 
-          const sentAt = Date.now();
           const ok = session.ping((err, duration) => {
             clearTimeout(pingTimer);
-            entry.pingInFlight = false;
-            if (timedOut) return;
-            if (err) {
-              log(`[H2] PING 失败 ${origin}: ${err.message}`);
+            const ackTs = Date.now();
+            if (timedOut) {
+              if (!err && !session.closed && !session.destroyed) {
+                entry.lastActivityMs = ackTs;
+                entry.lastRxMs = ackTs;
+                entry.consecutivePingTimeouts = 0;
+                log(
+                  `[H2] ♥ PING ACK ${origin} (${Math.round(duration ?? ackTs - sentAt)}ms, 活跃流=${entry.activeStreams})`
+                );
+              }
               return;
             }
-            entry.lastActivityMs = Date.now();
+            entry.pingInFlight = false;
+            if (err) {
+              if (!session.closed && !session.destroyed) {
+                log(`[H2] PING 失败 ${origin}: ${err.message}`);
+              }
+              return;
+            }
+            entry.lastActivityMs = ackTs;
+            entry.lastRxMs = ackTs;
+            entry.consecutivePingTimeouts = 0;
             log(
-              `[H2] ♥ PING ACK ${origin} (${Math.round(duration ?? Date.now() - sentAt)}ms, 活跃流=${entry.activeStreams})`
+              `[H2] ♥ PING ACK ${origin} (${Math.round(duration ?? ackTs - sentAt)}ms, 活跃流=${entry.activeStreams})`
             );
           });
           if (!ok) {
@@ -802,8 +903,10 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
     const method = clientReq.method || "GET";
     const startedAt = Date.now();
 
-    // 在上游建连完成前先暂存请求体分片，避免丢失数据
+    // 在上游建连完成前或背压期间暂存请求体分片，保持严格顺序并防止无界堆满缓冲区
     const earlyChunks = [];
+    let earlyBytes = 0;
+    let waitingDrain = false;
     let reqEnded = false;
     let h2Stream = null;
     let activeEntry = null;
@@ -815,21 +918,68 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
         finished = true;
         activeEntry.activeStreams = Math.max(0, activeEntry.activeStreams - 1);
         activeEntry.lastStreamEndMs = Date.now();
+        if (activeEntry.draining && activeEntry.activeStreams === 0) {
+          try {
+            activeEntry.session.close();
+          } catch {}
+          cleanupEntry(activeEntry);
+        }
+      }
+    };
+
+    const scheduleDrainResume = () => {
+      if (waitingDrain || !h2Stream || h2Stream.destroyed) return;
+      waitingDrain = true;
+      if (!clientReq.isPaused() && !reqEnded) clientReq.pause();
+      h2Stream.once("drain", () => {
+        waitingDrain = false;
+        flushEarlyAndResume();
+      });
+    };
+
+    const flushEarlyAndResume = () => {
+      if (!h2Stream || h2Stream.writableEnded || h2Stream.destroyed) {
+        earlyChunks.length = 0;
+        earlyBytes = 0;
+        return;
+      }
+      while (earlyChunks.length > 0) {
+        const c = earlyChunks.shift();
+        earlyBytes = Math.max(0, earlyBytes - c.length);
+        const ok = h2Stream.write(c);
+        if (!ok) {
+          scheduleDrainResume();
+          return;
+        }
+      }
+      if (reqEnded) {
+        if (!h2Stream.writableEnded && !h2Stream.destroyed) h2Stream.end();
+      } else if (clientReq.isPaused() && !clientReq.destroyed) {
+        clientReq.resume();
       }
     };
 
     clientReq.on("data", (chunk) => {
       if (activeEntry) activeEntry.lastActivityMs = Date.now();
-      if (h2Stream) {
-        if (!h2Stream.writableEnded) h2Stream.write(chunk);
+      if (h2Stream && !waitingDrain && earlyChunks.length === 0) {
+        if (!h2Stream.writableEnded && !h2Stream.destroyed) {
+          const ok = h2Stream.write(chunk);
+          if (!ok) scheduleDrainResume();
+        }
       } else {
         earlyChunks.push(chunk);
+        earlyBytes += chunk.length;
+        if (earlyBytes >= 262144 && !clientReq.isPaused()) {
+          clientReq.pause();
+        }
       }
     });
     clientReq.on("end", () => {
       reqEnded = true;
       if (activeEntry) activeEntry.lastActivityMs = Date.now();
-      if (h2Stream && !h2Stream.writableEnded) h2Stream.end();
+      if (h2Stream && !waitingDrain && earlyChunks.length === 0 && !h2Stream.writableEnded && !h2Stream.destroyed) {
+        h2Stream.end();
+      }
     });
     clientReq.on("aborted", () => {
       releaseStream();
@@ -881,7 +1031,10 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
         h2Stream = entry.session.request(h2Headers);
 
         h2Stream.on("response", (headers) => {
-          entry.lastActivityMs = Date.now();
+          const nowTs = Date.now();
+          entry.lastActivityMs = nowTs;
+          entry.lastRxMs = nowTs;
+          entry.consecutivePingTimeouts = 0;
           const status = Number(headers[":status"] || 502);
           const outHeaders = {};
           for (const [k, v] of Object.entries(headers)) {
@@ -890,13 +1043,16 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
             outHeaders[k] = v;
           }
           headersSent = true;
-          log(`[REQ] ${method} ${targetHost}${reqPath.slice(0, 80)} -> H2 ${status} (+${Date.now() - startedAt}ms)`);
+          log(`[REQ] ${method} ${targetHost}${reqPath.slice(0, 80)} -> H2 ${status} (+${nowTs - startedAt}ms)`);
           clientRes.writeHead(status, outHeaders);
           clientRes.flushHeaders();
         });
 
         h2Stream.on("data", (chunk) => {
-          entry.lastActivityMs = Date.now();
+          const nowTs = Date.now();
+          entry.lastActivityMs = nowTs;
+          entry.lastRxMs = nowTs;
+          entry.consecutivePingTimeouts = 0;
           if (!clientRes.writableEnded) {
             const ok = clientRes.write(chunk);
             if (!ok) {
@@ -907,28 +1063,32 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
         });
 
         h2Stream.on("end", () => {
-          entry.lastActivityMs = Date.now();
+          const nowTs = Date.now();
+          entry.lastActivityMs = nowTs;
+          entry.lastRxMs = nowTs;
           releaseStream();
-          log(`[OK ] ${method} ${targetHost}${reqPath.slice(0, 80)} (${Date.now() - startedAt}ms)`);
+          log(`[OK ] ${method} ${targetHost}${reqPath.slice(0, 80)} (${nowTs - startedAt}ms)`);
           if (!clientRes.writableEnded) clientRes.end();
         });
 
         h2Stream.on("error", (err) => {
+          const errMsg = String(err && err.message ? err.message : err);
+          log(`[ERR] H2流异常 ${targetHost}${reqPath.slice(0, 60)}: ${errMsg}`);
+          if (errMsg.includes("NGHTTP2_ENHANCE_YOUR_CALM") && activeEntry && h2Pool.get(activeEntry.origin) === activeEntry) {
+            activeEntry.draining = true;
+            h2Pool.delete(activeEntry.origin);
+            log(`[H2] 触发流限流 (ENHANCE_YOUR_CALM)，新请求将切换至新连接 ${activeEntry.origin}`);
+          }
           releaseStream();
-          log(`[ERR] H2流异常 ${targetHost}${reqPath.slice(0, 60)}: ${err.message}`);
           if (!headersSent && !clientRes.headersSent) {
             clientRes.writeHead(502, { "content-type": "text/plain" });
-            clientRes.end(`Upstream H2 error: ${err.message}`);
+            clientRes.end(`Upstream H2 error: ${errMsg}`);
           } else if (!clientRes.destroyed) {
             clientRes.destroy(err);
           }
         });
 
-        for (const c of earlyChunks) {
-          if (!h2Stream.writableEnded) h2Stream.write(c);
-        }
-        earlyChunks.length = 0;
-        if (reqEnded && !h2Stream.writableEnded) h2Stream.end();
+        flushEarlyAndResume();
       } catch (err) {
         releaseStream();
         log(`[ERR] 上游连接失败 ${targetHost}:${targetPort}: ${err.message}`);

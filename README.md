@@ -36,7 +36,7 @@
 本地在 `127.0.0.1`（默认端口 `18765`）启动轻量级网关代理：
 
 1. **定向升级 HTTP/1.1 → HTTP/2**：仅对 CloudCode / Gemini API 白名单域名（`daily-cloudcode-pa.googleapis.com`、`generativelanguage.googleapis.com`、`cloudcode-pa.googleapis.com`）执行本地自签 CA 协议升级，上游复用 HTTP/2 连接池。
-2. **每 10 秒发送标准 HTTP/2 PING 帧**：持续保活上游连接（10 秒未收到 ACK 则销毁死连接并在下次请求重建，空闲 10 分钟无流自动释放），跨过代理节点 30~60 秒超时阈值。
+2. **每 10 秒发送标准 HTTP/2 PING 帧**：持续保活上游连接（结合底层 Socket 真实收发字节检测、`20 秒` 超时容错与连续 2 次无响应再重连策略，同时对大上下文上传增加背压与 `1 MiB` 流控窗口，避免高负载上传拥塞期间误杀健康对话流；空闲 10 分钟无流自动释放），跨过代理节点 30~60 秒超时阈值。
 3. **非目标流量纯 TCP 透传**：浏览器、终端及系统其余流量直接走纯隧道透传，不解包、不拦截。
 4. **不污染系统根证书库**：首次启动在 `%LOCALAPPDATA%\AntigravityH2KeepAlive\certs` 生成本地 CA，仅通过 `AGY_LLM_GATEWAY_PROXY_URL`、`AGY_LLM_GATEWAY_CA_CERT`、`AGY_CA_CERT` 环境变量定向注入由脚本启动的 Antigravity 进程。
 
